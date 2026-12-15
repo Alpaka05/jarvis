@@ -6,7 +6,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
-from core.llm.base import LLMError, LLMProvider, LLMResponse, ToolCall, Usage, group_tool_results
+from core.llm.base import LLMError, LLMProvider, LLMResponse, TextFn, ToolCall, Usage, group_tool_results
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +25,8 @@ class GeminiProvider(LLMProvider):
         api_key: str,
         model: str = "gemini-3.6-flash",
         fallback_models: Optional[List[str]] = None,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float = 20.0,
+        thinking_level: str = "",
     ):
         if not api_key:
             raise LLMError("GEMINI_API_KEY fehlt in der .env-Datei.")
@@ -40,8 +41,12 @@ class GeminiProvider(LLMProvider):
         self.model = model
         self.models: List[str] = [model] + [m for m in (fallback_models or []) if m and m != model]
         self._cooldown_until: Dict[str, float] = {}  # Modell → Zeitpunkt, ab dem es wieder nutzbar ist
+        self.thinking_level = thinking_level
+        self._no_thinking_level: set = set()  # Modelle, die thinking_level ablehnen (z.B. ältere 2.x)
 
     # ── Rotation ─────────────────────────────────────────────────────────────
+
+    OVERLOAD_PAUSE = 300.0  # überlastetes oder hängendes Modell so lange überspringen
 
     @staticmethod
     def _retry_seconds(error_text: str, default: float = 60.0) -> float:
@@ -57,6 +62,22 @@ class GeminiProvider(LLMProvider):
     def _is_unknown_model(error_text: str) -> bool:
         """Modell gibt es (für diesen Key) nicht oder nicht mehr – Google stellt ältere Modelle ein."""
         return "404" in error_text or "NOT_FOUND" in error_text
+
+    @staticmethod
+    def _rejects_thinking_level(error_text: str) -> bool:
+        return ("400" in error_text or "INVALID_ARGUMENT" in error_text) and "thinking" in error_text.lower()
+
+    def _config(self, model: str, system: str, tools: List[Dict[str, Any]]):
+        t = self._types
+        thinking = None
+        if self.thinking_level and model not in self._no_thinking_level:
+            thinking = t.ThinkingConfig(thinking_level=self.thinking_level)
+        return t.GenerateContentConfig(
+            system_instruction=system or None,
+            tools=self.convert_tools(tools),
+            automatic_function_calling=t.AutomaticFunctionCallingConfig(disable=True),
+            thinking_config=thinking,
+        )
 
     def _available_models(self) -> List[str]:
         now = time.time()
@@ -120,24 +141,55 @@ class GeminiProvider(LLMProvider):
     # ── Aufruf ───────────────────────────────────────────────────────────────
 
     def chat(self, system: str, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> LLMResponse:
-        t = self._types
-        cfg = t.GenerateContentConfig(
-            system_instruction=system or None,
-            tools=self.convert_tools(tools),
-            automatic_function_calling=t.AutomaticFunctionCallingConfig(disable=True),
-        )
+        return self._generate(system, messages, tools, None)
+
+    def chat_stream(
+        self, system: str, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], on_text: TextFn
+    ) -> LLMResponse:
+        return self._generate(system, messages, tools, on_text)
+
+    def _generate(self, system, messages, tools, on_text: Optional[TextFn]) -> LLMResponse:
         contents = self.convert_messages(messages)
-        response = None
+        result = None
         errors: List[str] = []
-        for model in self._available_models():
+        emitted = [False]  # schon Text weitergegeben? Dann nicht mehr auf ein anderes Modell wechseln
+
+        def emit(text: str):
+            emitted[0] = True
+            on_text(text)
+
+        models = self._available_models()
+        i = 0
+        while i < len(models):
+            model = models[i]
+            i += 1
+            cfg = self._config(model, system, tools)
             try:
-                response = self.client.models.generate_content(model=model, contents=contents, config=cfg)
+                if on_text is None:
+                    result = self._collect(self.client.models.generate_content(model=model, contents=contents, config=cfg))
+                else:
+                    result = self._collect_stream(
+                        self.client.models.generate_content_stream(model=model, contents=contents, config=cfg), emit
+                    )
                 self.model = model  # zuletzt erfolgreiches Modell merken (für Statusanzeige/Kosten)
                 break
+            except LLMError:
+                raise
             except Exception as e:
                 text = str(e)
+                if emitted[0]:  # Antwort bricht mitten im Satz ab – ein zweites Modell finge von vorn an
+                    raise LLMError(f"Gemini ({model}): Antwort abgebrochen: {text[:300]}") from e
+                if cfg.thinking_config is not None and self._rejects_thinking_level(text):
+                    # Gleiches Modell noch einmal mit seiner Standard-Denkzeit
+                    log.info("Gemini %s kennt thinking_level nicht, nutze den Standard: %s", model, text[:200])
+                    self._no_thinking_level.add(model)
+                    i -= 1
+                    continue
                 if self._is_rate_limited(text):
-                    wait = self._retry_seconds(text)
+                    # Minuten-Kontingent (429) ist bald wieder frei; Überlastung oder Timeout dauern
+                    # erfahrungsgemäß länger – sonst hinge jede Anfrage erneut im Timeout
+                    quota = "429" in text or "RESOURCE_EXHAUSTED" in text
+                    wait = self._retry_seconds(text, 60.0 if quota else self.OVERLOAD_PAUSE)
                     self._cooldown_until[model] = time.time() + wait
                     log.info("Gemini %s ausgelastet, Pause %.0f s: %s", model, wait, text[:200])
                     errors.append(f"{model}: ausgelastet oder Kontingent erschöpft, wieder in {int(wait)} s")
@@ -149,15 +201,13 @@ class GeminiProvider(LLMProvider):
                     errors.append(f"{model}: gibt es nicht (mehr) – GEMINI_FALLBACK_MODELS anpassen")
                     continue
                 raise LLMError(f"Gemini ({model}): {text[:300]}") from e
-        if response is None:
+        if result is None:
             raise LLMError("Gemini: kein Modell verfügbar – " + "; ".join(errors))
 
-        if not response.candidates:
-            raise LLMError("Gemini: Leere Antwort (möglicherweise blockiert).")
-        content = response.candidates[0].content
+        parts, finish_reason, meta = result
         text_parts: List[str] = []
         tool_calls: List[ToolCall] = []
-        for i, part in enumerate(content.parts or []):
+        for i, part in enumerate(parts):
             fc = getattr(part, "function_call", None)
             if fc is not None and fc.name:
                 tool_calls.append(ToolCall(id=fc.id or f"call_{i}", name=fc.name, arguments=dict(fc.args or {})))
@@ -166,21 +216,67 @@ class GeminiProvider(LLMProvider):
 
         raw = None
         try:
+            content = self._types.Content(role="model", parts=parts)
             raw = {"provider": "gemini", "content": content.model_dump(exclude_none=True)}
         except Exception:
             pass
 
         usage = Usage(calls=1)
-        meta = getattr(response, "usage_metadata", None)
         if meta is not None:
             cached = getattr(meta, "cached_content_token_count", 0) or 0
             usage.input_tokens = (getattr(meta, "prompt_token_count", 0) or 0) - cached
             usage.cache_read_tokens = cached
             usage.output_tokens = (getattr(meta, "candidates_token_count", 0) or 0) + (getattr(meta, "thoughts_token_count", 0) or 0)
         return LLMResponse(
-            text="\n".join(text_parts).strip(),
+            text=("" if on_text is not None else "\n").join(text_parts).strip(),
             tool_calls=tool_calls,
             raw=raw,
-            stop_reason=str(getattr(response.candidates[0], "finish_reason", "") or ""),
+            stop_reason=finish_reason,
             usage=usage,
+        )
+
+    @staticmethod
+    def _collect(response):
+        """Einzelantwort → (Teile, finish_reason, usage_metadata)."""
+        if not response.candidates:
+            raise LLMError("Gemini: Leere Antwort (möglicherweise blockiert).")
+        candidate = response.candidates[0]
+        parts = list((candidate.content.parts if candidate.content else None) or [])
+        return parts, str(getattr(candidate, "finish_reason", "") or ""), getattr(response, "usage_metadata", None)
+
+    def _collect_stream(self, chunks, emit: TextFn):
+        """Gestreamte Antwort einsammeln, Text sofort weitergeben → (Teile, finish_reason, usage_metadata)."""
+        parts: List[Any] = []
+        finish_reason = ""
+        meta = None
+        got_candidate = False
+        for chunk in chunks:
+            if getattr(chunk, "usage_metadata", None) is not None:
+                meta = chunk.usage_metadata
+            if not chunk.candidates:
+                continue
+            got_candidate = True
+            candidate = chunk.candidates[0]
+            if getattr(candidate, "finish_reason", None):
+                finish_reason = str(candidate.finish_reason)
+            for part in (candidate.content.parts if candidate.content else None) or []:
+                if self._is_plain_text(part) and parts and self._is_plain_text(parts[-1]):
+                    # Textstücke zu einem Teil zusammenfassen, damit der Verlauf nicht aus Hunderten Teilen besteht
+                    parts[-1] = self._types.Part(text=parts[-1].text + part.text)
+                else:
+                    parts.append(part)
+                if getattr(part, "text", None) and not getattr(part, "thought", False):
+                    emit(part.text)
+        if not got_candidate:
+            raise LLMError("Gemini: Leere Antwort (möglicherweise blockiert).")
+        return parts, finish_reason, meta
+
+    @staticmethod
+    def _is_plain_text(part) -> bool:
+        """Reiner Antworttext – ohne Gedanken, Signatur oder Funktionsaufruf, die unverändert bleiben müssen."""
+        return (
+            bool(getattr(part, "text", None))
+            and not getattr(part, "thought", False)
+            and not getattr(part, "thought_signature", None)
+            and getattr(part, "function_call", None) is None
         )
