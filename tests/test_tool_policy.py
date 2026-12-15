@@ -219,6 +219,87 @@ def test_invalid_entity_ids_never_reach_home_assistant(ha, entity_id):
     assert posted == []
 
 
+
+# ── Sammelbefehle und Zustand nach dem Schalten ──────────────────────────────
+
+
+def test_list_in_data_is_a_safe_group_call_without_empty_prompt():
+    # So kam es am 2026-12-15 vom LLM: keine entity_id, die Lampen als Liste in data
+    lights = ["light.led_leisten", "light.bett", "light.zuhause"]
+    args = {"action": "call_service", "service": "turn_off", "data": {"entity_id": lights}}
+    assert HomeAssistantTool().policy(**args).risk is Risk.SAFE
+
+
+def test_group_call_with_risky_domain_names_every_target():
+    args = {"action": "call_service", "service": "turn_off", "entity_ids": ["light.bad", "lock.haustuer"]}
+    policy = HomeAssistantTool().policy(**args)
+    assert policy.risk is Risk.CONFIRM
+    assert policy.prompt.startswith("Smart Home: light.turn_off, lock.turn_off auf light.bad, lock.haustuer ausführen")
+
+
+def test_call_without_target_needs_no_confirmation_and_fails():
+    tool = HomeAssistantTool()
+    assert tool.policy(action="call_service", service="turn_off").risk is Risk.SAFE
+    assert not tool.execute(action="call_service", service="turn_off").success
+
+
+def test_group_call_posts_once_per_domain(ha):
+    tool, posted = ha
+    result = tool.execute(
+        action="call_service",
+        service="turn_on",
+        data={"entity_id": ["light.a", "light.b", "switch.c"], "brightness_pct": 10},
+    )
+    assert result.success
+    assert posted == [
+        ("http://ha.test:8123/api/services/light/turn_on", {"brightness_pct": 10, "entity_id": ["light.a", "light.b"]}),
+        ("http://ha.test:8123/api/services/switch/turn_on", {"brightness_pct": 10, "entity_id": "switch.c"}),
+    ]
+
+
+@pytest.mark.parametrize("target", ["all", ["light.a", "all"], [f"light.l{i}" for i in range(30)]])
+def test_invalid_or_too_many_group_targets_are_refused(ha, target):
+    tool, posted = ha
+    assert not tool.execute(action="call_service", service="turn_off", entity_ids=target if isinstance(target, list) else [target]).success
+    assert posted == []
+
+
+def _states(monkeypatch, sequence):
+    """requests.get liefert nacheinander die Zustände aus sequence (der letzte bleibt)."""
+    calls = {"n": 0}
+
+    class Resp:
+        def __init__(self, state):
+            self.state = state
+
+        def json(self):
+            return {"entity_id": "light.bett", "state": self.state, "attributes": {"friendly_name": "Bett"}}
+
+    def get(url, **kw):
+        state = sequence[min(calls["n"], len(sequence) - 1)]
+        calls["n"] += 1
+        return Resp(state)
+
+    monkeypatch.setattr(ha_module.requests, "get", get)
+    monkeypatch.setattr(ha_module, "_sleep", lambda s: None)
+    return calls
+
+
+def test_state_is_read_after_the_device_reports_it(ha, monkeypatch):
+    tool, _ = ha
+    calls = _states(monkeypatch, ["on", "on", "off"])
+    result = tool.execute(action="call_service", entity_id="light.bett", service="turn_off")
+    assert result.success and "Bett [light.bett]: off" in result.output and "Hinweis" not in result.output
+    assert calls["n"] == 3
+
+
+def test_slow_device_gets_a_hint_instead_of_a_wrong_state(ha, monkeypatch):
+    tool, _ = ha
+    _states(monkeypatch, ["on"])
+    monkeypatch.setattr(ha_module, "STATE_WAIT_SECONDS", 0.0)
+    result = tool.execute(action="call_service", entity_id="light.bett", service="turn_off")
+    assert result.success and "light.bett meldet nach 0 s noch nicht 'off'" in result.output
+
 # ── Mail ─────────────────────────────────────────────────────────────────────
 
 

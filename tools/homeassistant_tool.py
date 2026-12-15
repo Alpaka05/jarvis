@@ -1,6 +1,7 @@
 import json
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import requests
 
@@ -20,6 +21,15 @@ SAFE_DOMAINS = {
 TARGET_KEYS = {"entity_id", "device_id", "area_id", "floor_id", "label_id"}
 ENTITY_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 SERVICE_RE = re.compile(r"^[a-z0-9_]+$")
+MAX_TARGETS = 25  # mehr Geräte auf einmal schaltet ein Sprachbefehl nicht
+# Nach dem Schalten so lange (Sekunden) auf den neuen Zustand warten: Zigbee-/WLAN-Lampen melden
+# ihn erst einige hundert Millisekunden nach der Antwort von Home Assistant
+STATE_WAIT_SECONDS = 2.0
+STATE_POLL_SECONDS = 0.25
+EXPECTED_STATE = {"turn_on": "on", "turn_off": "off"}
+# Nur hier heißt der Zustand danach sicher on/off (Szenen: Zeitstempel, Mediaplayer: playing/idle …)
+ON_OFF_DOMAINS = {"light", "switch", "fan", "input_boolean", "siren"}
+_sleep = time.sleep  # in Tests ersetzbar
 
 
 class HomeAssistantTool(BaseTool):
@@ -46,6 +56,12 @@ class HomeAssistantTool(BaseTool):
                 "description": "Suchbegriff für list_entities (Name oder Raum, z.B. 'bad', 'küche', 'tv').",
             },
             "entity_id": {"type": "string", "description": "Entität, z.B. light.licht_bad (get_state / call_service)."},
+            "entity_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Mehrere Entitäten für EINEN call_service, z.B. alle Lichter ausschalten: "
+                "[\"light.bett\", \"light.bad\"]. Statt vieler einzelner Aufrufe.",
+            },
             "service": {
                 "type": "string",
                 "description": "Dienst für call_service, z.B. turn_on, turn_off, toggle, set_temperature, select_option.",
@@ -61,25 +77,63 @@ class HomeAssistantTool(BaseTool):
     # ── Rückfragen ───────────────────────────────────────────────────────────
 
     @staticmethod
-    def _service_call(kwargs: Dict[str, Any]) -> Optional[tuple]:
-        """(entity_id, service, data) für steuernde Aufrufe, sonst None."""
+    def _targets(kwargs: Dict[str, Any]) -> List[str]:
+        """Ziel-Entitäten aus entity_id (Text, Komma-Liste oder Liste) und entity_ids.
+
+        Fehlen beide, zählt data.entity_id: LLMs packen Sammelbefehle gern dorthin. So wird das
+        Ziel sichtbar, geprüft und in der Rückfrage genannt, statt still verworfen zu werden.
+        """
+        raw: List[Any] = []
+        for key in ("entity_id", "entity_ids"):
+            value = kwargs.get(key)
+            raw.extend(value.split(",") if isinstance(value, str) else value if isinstance(value, (list, tuple)) else [])
+        data = kwargs.get("data")
+        if not any(str(v).strip() for v in raw) and isinstance(data, dict):
+            value = data.get("entity_id")
+            raw = value.split(",") if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else []
+        targets: List[str] = []
+        for item in raw:
+            entity = str(item).strip()
+            if entity and entity not in targets:
+                targets.append(entity)
+        return targets
+
+    @staticmethod
+    def _check_targets(targets: List[str]) -> Optional[str]:
+        """Fehlermeldung, wenn die Ziele nicht ausgeführt werden dürfen, sonst None."""
+        if not targets:
+            return "Bitte eine entity_id angeben (ggf. erst mit list_entities suchen)."
+        if len(targets) > MAX_TARGETS:
+            return f"Zu viele Entitäten auf einmal ({len(targets)}, höchstens {MAX_TARGETS})."
+        bad = [t for t in targets if not ENTITY_RE.match(t)]
+        if bad:
+            return f"Ungültige entity_id '{bad[0]}' (erwartet z.B. light.wohnzimmer)."
+        return None
+
+    @classmethod
+    def _service_call(cls, kwargs: Dict[str, Any]) -> Optional[Tuple[List[str], str, Optional[Dict[str, Any]]]]:
+        """(Ziele, service, data) für steuernde Aufrufe, sonst None."""
         action = kwargs.get("action", "list_entities")
         if action not in ("call_service", "turn_on", "turn_off", "toggle"):
             return None
         service = kwargs.get("service") or (action if action != "call_service" else "turn_on")
         data = kwargs.get("data") if isinstance(kwargs.get("data"), dict) else None
-        return str(kwargs.get("entity_id") or ""), str(service), data
+        return cls._targets(kwargs), str(service), data
 
     def policy(self, **kwargs) -> Policy:
         call = self._service_call(kwargs)
         if call is None:
             return Policy()
-        entity_id, service, data = call
-        domain = entity_id.split(".")[0]
-        if domain in SAFE_DOMAINS:
+        targets, service, data = call
+        if self._check_targets(targets):
+            return Policy()  # execute() lehnt ab, bevor etwas an Home Assistant geht – nichts zu bestätigen
+        domains = sorted({t.split(".")[0] for t in targets})
+        if set(domains) <= SAFE_DOMAINS:
             return Policy()
-        extra = f"\nDaten: {json.dumps(data, ensure_ascii=False)}" if data else ""
-        return Policy(Risk.CONFIRM, f"Smart Home: {domain}.{service} auf {entity_id} ausführen{extra}")
+        settings = {k: v for k, v in (data or {}).items() if k not in TARGET_KEYS}
+        extra = f"\nDaten: {json.dumps(settings, ensure_ascii=False)}" if settings else ""
+        services = ", ".join(f"{d}.{service}" for d in domains)
+        return Policy(Risk.CONFIRM, f"Smart Home: {services} auf {', '.join(targets)} ausführen{extra}")
 
     def _headers(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {config.HA_TOKEN}", "Content-Type": "application/json"}
@@ -157,37 +211,89 @@ class HomeAssistantTool(BaseTool):
 
     # ── Steuern ──────────────────────────────────────────────────────────────
 
-    def call_service(self, entity_id: str, service: str, data: Optional[Dict[str, Any]] = None) -> ToolResult:
+    def call_service(
+        self, entity_id: Union[str, List[str]], service: str, data: Optional[Dict[str, Any]] = None
+    ) -> ToolResult:
         if not self._is_configured():
             return self._not_configured()
+        targets = self._targets({"entity_id": entity_id})
         # Geprüft wird hier, nicht nur im Schema: entity_id und Dienst landen im URL-Pfad
-        if not ENTITY_RE.match(entity_id):
-            return ToolResult.fail(f"Ungültige entity_id '{entity_id}' (erwartet z.B. light.wohnzimmer).")
+        problem = self._check_targets(targets)
+        if problem:
+            return ToolResult.fail(problem)
         if not SERVICE_RE.match(service):
             return ToolResult.fail(f"Ungültiger Dienst '{service}' (erwartet z.B. turn_on).")
-        domain = entity_id.split(".")[0]
-        # Szenen und Skripte werden immer über turn_on aktiviert
-        if domain in ("scene", "script") and service in ("activate", "run", "start"):
-            service = "turn_on"
         # 'data' darf nur Einstellungen liefern, nie das Ziel ändern – sonst ginge die bestätigte
         # (oder als harmlos eingestufte) Aktion an andere Geräte
         settings = {k: v for k, v in (data or {}).items() if k not in TARGET_KEYS}
-        payload = {**settings, "entity_id": entity_id}
-        try:
-            resp = requests.post(
-                f"{config.HA_URL}/api/services/{domain}/{service}", headers=self._headers(), json=payload, timeout=8
-            )
-            if resp.status_code != 200:
-                return ToolResult.fail(f"Home Assistant Fehler ({resp.status_code}): {resp.text[:300]}")
-        except Exception as e:
-            return ToolResult.fail(f"Fehler bei Home Assistant Aufruf: {e}")
 
-        # Neuen Zustand mitliefern, damit das LLM bestätigen kann
-        try:
-            state = requests.get(f"{config.HA_URL}/api/states/{entity_id}", headers=self._headers(), timeout=5).json()
-            return ToolResult.ok(f"'{domain}.{service}' ausgeführt. Neuer Zustand: {self._fmt(state)}")
-        except Exception:
-            return ToolResult.ok(f"'{domain}.{service}' auf {entity_id} ausgeführt.")
+        by_domain: Dict[str, List[str]] = {}
+        for target in targets:
+            by_domain.setdefault(target.split(".")[0], []).append(target)
+        done: List[str] = []
+        errors: List[str] = []
+        called: List[str] = []
+        for domain, ids in by_domain.items():
+            dom_service = service
+            # Szenen und Skripte werden immer über turn_on aktiviert
+            if domain in ("scene", "script") and service in ("activate", "run", "start"):
+                dom_service = "turn_on"
+            payload = {**settings, "entity_id": ids[0] if len(ids) == 1 else ids}
+            try:
+                resp = requests.post(
+                    f"{config.HA_URL}/api/services/{domain}/{dom_service}", headers=self._headers(), json=payload, timeout=8
+                )
+                if resp.status_code != 200:
+                    errors.append(f"Home Assistant Fehler bei {domain}.{dom_service} ({resp.status_code}): {resp.text[:300]}")
+                    continue
+            except Exception as e:
+                errors.append(f"Fehler bei Home Assistant Aufruf {domain}.{dom_service}: {e}")
+                continue
+            done.extend(ids)
+            called.append(f"'{domain}.{dom_service}'")
+
+        if not done:
+            return ToolResult.fail("\n".join(errors))
+
+        # Neuen Zustand mitliefern, damit das LLM bestätigen kann – erst, wenn die Geräte ihn melden
+        states, pending = self._states_after(done, service)
+        lines = [self._fmt(states[t]) if t in states else f"- {t}: Zustand unbekannt" for t in done]
+        head = f"{', '.join(called)} ausgeführt" + (f" ({len(done)} Entitäten)" if len(done) > 1 else "")
+        text = f"{head}. Neuer Zustand: {lines[0]}" if len(lines) == 1 else f"{head}. Neuer Zustand:\n" + "\n".join(lines)
+        if pending:
+            text += (
+                f"\nHinweis: {', '.join(pending)} meldet nach {STATE_WAIT_SECONDS:g} s noch nicht "
+                f"'{EXPECTED_STATE.get(service, '?')}' – Gerät reagiert verzögert oder ist nicht erreichbar."
+            )
+        if errors:
+            return ToolResult.fail(text + "\nTeilweise fehlgeschlagen:\n" + "\n".join(errors))
+        return ToolResult.ok(text)
+
+    def _states_after(self, entity_ids: List[str], service: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+        """Liest die Zustände nach dem Schalten. Wo der Zustand danach feststeht (Licht an/aus …),
+        wird bis STATE_WAIT_SECONDS gewartet, bis er gemeldet wird; sonst einmal kurz gewartet.
+        Gibt (Zustände, Entitäten ohne erwarteten Zustand) zurück."""
+        expected = {
+            e: EXPECTED_STATE[service]
+            for e in entity_ids
+            if service in EXPECTED_STATE and e.split(".")[0] in ON_OFF_DOMAINS
+        }
+        states: Dict[str, Dict[str, Any]] = {}
+        todo = list(entity_ids)
+        deadline = time.monotonic() + STATE_WAIT_SECONDS
+        if not expected:
+            _sleep(min(0.5, STATE_WAIT_SECONDS))
+        while True:
+            for entity_id in todo:
+                try:
+                    resp = requests.get(f"{config.HA_URL}/api/states/{entity_id}", headers=self._headers(), timeout=5)
+                    states[entity_id] = resp.json()
+                except Exception:
+                    pass
+            todo = [e for e, want in expected.items() if states.get(e, {}).get("state") != want]
+            if not todo or time.monotonic() >= deadline:
+                return states, todo
+            _sleep(STATE_POLL_SECONDS)
 
     def execute(self, action: str = "list_entities", **kwargs) -> ToolResult:
         if action in ("list_entities", "list", "get_states", "status"):
@@ -198,10 +304,9 @@ class HomeAssistantTool(BaseTool):
                 return ToolResult.fail("Bitte eine entity_id angeben.")
             return self.get_state(entity_id)
         if action in ("call_service", "turn_on", "turn_off", "toggle"):
-            entity_id = kwargs.get("entity_id")
-            if not entity_id:
-                return ToolResult.fail("Bitte eine entity_id angeben (ggf. erst mit list_entities suchen).")
-            service = kwargs.get("service") or (action if action != "call_service" else "turn_on")
-            data = kwargs.get("data") if isinstance(kwargs.get("data"), dict) else None
-            return self.call_service(entity_id, service, data)
+            targets, service, data = self._service_call({**kwargs, "action": action})
+            problem = self._check_targets(targets)
+            if problem:
+                return ToolResult.fail(problem)
+            return self.call_service(targets, service, data)
         return ToolResult.fail(f"Unbekannte Home Assistant Aktion: {action}")
