@@ -14,8 +14,9 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
-from typing import Optional
+from typing import Callable, Optional, TypeVar
 
 from config import IS_LINUX, IS_MAC, IS_WINDOWS, config
 
@@ -426,18 +427,81 @@ def play_audio_process(path: str) -> Optional[subprocess.Popen]:
     return None
 
 
+# ── Edge-TTS mit harter Zeitgrenze ──────────────────────────────────────────
+
+EDGE_COOLDOWN = 300.0  # so lange nach einem Ausfall direkt die Systemstimme nehmen (Sekunden)
+_edge_down_until = 0.0
+_T = TypeVar("_T")
+
+
+def edge_available() -> bool:
+    """False, solange Edge-TTS nach einem Ausfall als gestört gilt."""
+    return time.monotonic() >= _edge_down_until
+
+
+def mark_edge_down(reason: str):
+    global _edge_down_until
+    if edge_available():  # nur einmal pro Ausfall melden
+        log.warning("Edge-TTS gestört (%s) – %d min Systemstimme", reason, EDGE_COOLDOWN // 60)
+    _edge_down_until = time.monotonic() + EDGE_COOLDOWN
+
+
+def run_edge(fn: Callable[[float], Optional[_T]], timeout: Optional[float] = None) -> Optional[_T]:
+    """Führt einen Edge-TTS-Aufruf mit harter Zeitgrenze aus (fn bekommt das Limit in Sekunden).
+
+    Microsoft lehnt alte edge-tts-Versionen zeitweise ab, und manche Versionen warten dann ohne
+    Ende. Antwortet Edge nicht rechtzeitig oder scheitert, kommt None (→ Systemstimme), und Edge
+    wird EDGE_COOLDOWN Sekunden lang übersprungen, damit nicht jeder Satz erneut wartet.
+    """
+    if not edge_available():
+        return None
+    limit = max(1.0, float(timeout if timeout is not None else getattr(config, "EDGE_TIMEOUT", 8.0)))
+    result: dict = {}
+
+    def work():
+        try:
+            result["value"] = fn(limit)
+        except Exception as e:  # noqa: BLE001 – jeder Fehler heißt: Systemstimme
+            result["error"] = e
+
+    worker = threading.Thread(target=work, name="edge-tts", daemon=True)
+    worker.start()
+    worker.join(limit)
+    if worker.is_alive():  # hängt weiter im Hintergrund (Daemon), wird aber nicht mehr abgewartet
+        mark_edge_down(f"keine Antwort nach {limit:.0f} s")
+        return None
+    if "error" in result:
+        mark_edge_down(f"{type(result['error']).__name__}: {str(result['error'])[:120]}")
+        return None
+    return result.get("value")
+
+
+def edge_communicate(text: str, voice: Optional[str], limit: float):
+    """edge_tts.Communicate mit Verbindungs- und Empfangs-Timeout (zusätzlich zur harten Grenze)."""
+    import edge_tts
+
+    return edge_tts.Communicate(
+        text,
+        voice or config.EDGE_VOICE,
+        rate=config.EDGE_RATE,
+        pitch=config.EDGE_PITCH,
+        connect_timeout=max(1, int(limit)),
+        receive_timeout=max(1, int(limit)),
+    )
+
+
 def synthesize_edge(text: str, voice: Optional[str] = None) -> Optional[str]:
     """Erzeugt mit Microsoft-Edge-TTS eine mp3-Datei und gibt den Pfad zurück (None bei Fehler)."""
+    return run_edge(lambda limit: _synthesize_edge_file(text, voice, limit))
+
+
+def _synthesize_edge_file(text: str, voice: Optional[str], limit: float) -> Optional[str]:
     try:
         import tempfile
 
-        import edge_tts
-
-        voice = voice or config.EDGE_VOICE
         fd, path = tempfile.mkstemp(prefix="jarvis_", suffix=".mp3")
         os.close(fd)
-        communicate = edge_tts.Communicate(text, voice, rate=config.EDGE_RATE, pitch=config.EDGE_PITCH)
-        communicate.save_sync(path)
+        edge_communicate(text, voice, limit).save_sync(path)
         if os.path.getsize(path) == 0:
             os.remove(path)
             return None
