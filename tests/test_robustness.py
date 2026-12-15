@@ -212,6 +212,40 @@ def test_tts_producer_ends_when_playback_fails(monkeypatch):
     assert not any(t.name == "tts-producer" for t in threading.enumerate())
 
 
+
+# ── Edge-TTS hängt: harte Zeitgrenze, dann Systemstimme ─────────────────────
+
+
+def test_hanging_edge_tts_falls_back_quickly_and_is_skipped_afterwards(monkeypatch):
+    monkeypatch.setattr(pu, "_edge_down_until", 0.0)
+    release = threading.Event()
+    calls = []
+
+    def hangs(limit):
+        calls.append(limit)
+        release.wait(5)  # wie edge-tts 7.2.8 nach dem 403 von Microsoft
+        return "zu spät"
+
+    start = time.monotonic()
+    assert pu.run_edge(hangs, timeout=1.0) is None
+    assert time.monotonic() - start < 2.0
+    assert not pu.edge_available()
+    assert pu.run_edge(hangs, timeout=1.0) is None  # in der Sperrzeit gar nicht erst versuchen
+    assert calls == [1.0]
+    release.set()
+
+
+def test_edge_tts_error_also_means_system_voice(monkeypatch):
+    monkeypatch.setattr(pu, "_edge_down_until", 0.0)
+
+    def fails(limit):
+        raise RuntimeError("403, message='Invalid response status'")
+
+    assert pu.run_edge(fails, timeout=1.0) is None
+    assert not pu.edge_available()
+    monkeypatch.setattr(pu, "_edge_down_until", 0.0)
+    assert pu.run_edge(lambda limit: "ok", timeout=1.0) == "ok"
+
 # ── Agent: beim Ersatz bleiben, ehrliche Timeouts ────────────────────────────
 
 

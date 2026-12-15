@@ -116,6 +116,8 @@ class Config:
     EDGE_VOICE: str = _env("EDGE_VOICE", "de-DE-ConradNeural")
     EDGE_RATE: str = _env("EDGE_RATE", "+0%")
     EDGE_PITCH: str = _env("EDGE_PITCH", "+0Hz")
+    # Spätestens nach so vielen Sekunden pro Satz auf die Systemstimme ausweichen (Edge hängt sonst ggf. endlos)
+    EDGE_TIMEOUT: float = _float("EDGE_TIMEOUT", "8")
     VOICE_NAME: str = _env("VOICE_NAME")  # Systemstimme (Fallback / TTS_ENGINE=system)
     LANGUAGE: str = _env("LANGUAGE", "de-DE")
 

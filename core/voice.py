@@ -69,20 +69,21 @@ def take_sentences(buffer: str, min_len: int = 30, first: bool = False) -> Tuple
 
 
 def synthesize_pcm(text: str, sample_rate: int = EDGE_SAMPLE_RATE) -> Optional[np.ndarray]:
-    """Edge-TTS → PCM (int16, mono) im Speicher. None bei Fehler (z.B. offline)."""
-    try:
-        import edge_tts
-        import miniaudio
+    """Edge-TTS → PCM (int16, mono) im Speicher. None bei Fehler, Zeitüberschreitung (EDGE_TIMEOUT)
+    oder solange Edge nach einem Ausfall gesperrt ist – dann spricht die Systemstimme."""
+    return platform_utils.run_edge(lambda limit: _synthesize_pcm_edge(text, sample_rate, limit))
 
-        comm = edge_tts.Communicate(text, config.EDGE_VOICE, rate=config.EDGE_RATE, pitch=config.EDGE_PITCH)
-        data = b"".join(chunk["data"] for chunk in comm.stream_sync() if chunk["type"] == "audio")
-        if not data:
-            return None
-        dec = miniaudio.decode(data, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=sample_rate)
-        pcm = np.frombuffer(bytes(dec.samples), dtype=np.int16)
-        return _trim_trailing_silence(pcm, sample_rate)
-    except Exception:
+
+def _synthesize_pcm_edge(text: str, sample_rate: int, limit: float) -> Optional[np.ndarray]:
+    import miniaudio
+
+    comm = platform_utils.edge_communicate(text, None, limit)
+    data = b"".join(chunk["data"] for chunk in comm.stream_sync() if chunk["type"] == "audio")
+    if not data:
         return None
+    dec = miniaudio.decode(data, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=sample_rate)
+    pcm = np.frombuffer(bytes(dec.samples), dtype=np.int16)
+    return _trim_trailing_silence(pcm, sample_rate)
 
 
 def _trim_trailing_silence(pcm: np.ndarray, sample_rate: int, threshold: int = 300, keep: float = 0.18) -> np.ndarray:
